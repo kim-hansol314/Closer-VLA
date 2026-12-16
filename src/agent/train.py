@@ -7,6 +7,9 @@ import logging
 import os
 from collections import deque
 
+from tqdm import tqdm
+from tqdm.contrib.logging import logging_redirect_tqdm
+
 import bitsandbytes as bnb
 import einops
 import numpy as np
@@ -32,6 +35,66 @@ from src.utils.monitor import (
 from src.utils.optim import CosineAnnealingWarmupRestarts, get_num_params_in_billions
 
 log = logging.getLogger(__name__)
+
+
+def _console_filter(record: logging.LogRecord) -> bool:
+    """drop records marked file_only (the periodic metric lines) from the console; run.log still gets them"""
+    return not getattr(record, "file_only", False)
+
+
+class EpochBar:
+    """
+    Console progress of gradient updates: one tqdm line per `epochs_per_bar` epochs. The line grows in place, stays
+    on screen when full, and the next one starts below. Resumed runs start mid-line at the restored update.
+    """
+
+    def __init__(self, n_updates: int, updates_per_epoch: int, epochs_per_bar: int, start_update: int):
+        self.n_updates = n_updates
+        self.updates_per_epoch = max(1, updates_per_epoch)
+        self.span = self.updates_per_epoch * max(1, epochs_per_bar)
+        self.n_epochs = -(-n_updates // self.updates_per_epoch)
+        self.postfix = ""
+        self.bar = None
+        if start_update < n_updates:
+            self._open(start_update)
+
+    def _open(self, cnt_update: int):
+        start = cnt_update // self.span * self.span
+        end = min(start + self.span, self.n_updates)
+        first, last = start // self.updates_per_epoch + 1, -(-end // self.updates_per_epoch)
+        desc = f"epoch {first}" if first == last else f"epoch {first}-{last}"
+        desc += f"/{self.n_epochs}"
+        self.bar = tqdm(
+            total=end - start,
+            initial=cnt_update - start,
+            desc=desc,
+            unit="upd",
+            dynamic_ncols=True,
+            leave=True,
+        )
+        if self.postfix:
+            self.bar.set_postfix_str(self.postfix, refresh=False)
+
+    def step(self, cnt_update: int):
+        """call once per gradient update, with the counter after the update"""
+        if self.bar is None:
+            return
+        self.bar.update(1)
+        if self.bar.n >= self.bar.total:
+            self.bar.close()
+            self.bar = None
+            if cnt_update < self.n_updates:
+                self._open(cnt_update)
+
+    def set_postfix(self, text: str):
+        self.postfix = text
+        if self.bar is not None:
+            self.bar.set_postfix_str(text)
+
+    def close(self):
+        if self.bar is not None:
+            self.bar.close()
+            self.bar = None
 
 
 class TrainAgent:
@@ -73,6 +136,9 @@ class TrainAgent:
         self.save_model_freq = int(cfg.save_model_freq)
         self.save_model_start = int(cfg.get("save_model_start", 0))
         self.log_freq = cfg.log_freq
+        # console progress bar (main rank): metric lines then go to run.log only
+        self.progress_bar = cfg.get("progress_bar", False) and self.main_rank
+        self.progress_bar_epochs = int(cfg.get("progress_bar_epochs", 1))
         self.log_dir = cfg.log_dir
         self.checkpoint_dir = os.path.join(self.log_dir, "checkpoint")
         os.makedirs(self.checkpoint_dir, exist_ok=True)
@@ -95,6 +161,8 @@ class TrainAgent:
         self.model = PiZero(cfg, use_ddp=self.multi_gpu)
         if cfg.resume_checkpoint_path:
             self.load_checkpoint(cfg.resume_checkpoint_path)
+        elif cfg.get("init_checkpoint_path", None):
+            self.load_init_weights(cfg.init_checkpoint_path)
         elif cfg.load_pretrained_weights:
             self.model.load_pretrained_weights()
         self.model.tie_action_proprio_weights()
@@ -248,11 +316,34 @@ class TrainAgent:
         return t
 
     def run(self):
+        if not self.progress_bar:
+            return self._run()
+        # console log lines are printed above the bar; the periodic metric lines go to run.log only
+        with logging_redirect_tqdm():
+            for handler in logging.getLogger().handlers:
+                if not isinstance(handler, logging.FileHandler):
+                    handler.addFilter(_console_filter)
+            return self._run()
+
+    def _run(self):
         timer = Timer()
         cnt_batch = 0 if not hasattr(self, "cnt_batch") else self.cnt_batch
         cnt_update = (
             0 if not hasattr(self, "cnt_update") else self.cnt_update
         )  # resume training if loaded checkpoint
+        bar = None
+        if self.progress_bar:
+            total_transitions = self.cfg.get("total_transitions", None)
+            bar = EpochBar(
+                n_updates=self.n_updates,
+                updates_per_epoch=(
+                    int(total_transitions) // self.cfg.global_batch_size
+                    if total_transitions
+                    else self.n_updates
+                ),
+                epochs_per_bar=self.progress_bar_epochs,
+                start_update=cnt_update,
+            )
         loss_deque = deque(maxlen=self.grad_accumulation_steps)
         new_eval_from_last_log = False
 
@@ -436,7 +527,10 @@ class TrainAgent:
                         self.save_training(
                             cnt_update, cnt_batch, main_rank=self.main_rank
                         )
-                        dist.barrier()
+                        if self.multi_gpu:  # dist is only imported for ddp
+                            dist.barrier()
+                    if bar is not None:
+                        bar.step(cnt_update)
 
                 # aggregate loss
                 if self.multi_gpu:
@@ -504,7 +598,13 @@ class TrainAgent:
                     log_msg = f"Batch {cnt_batch} Update {cnt_update}: t {timer():8.4f} | vram {peak_vram:6.3f} | loss {loss_metric:6.4f} | {metrics_msg} | action lr {self.action_optimizer.param_groups[0]['lr']:10.8f}"
                     if self.train_vlm:
                         log_msg += f" | vlm lr {self.vlm_optimizer.param_groups[0]['lr']:10.8f}"
-                    log.info(log_msg)
+                    log.info(log_msg, extra={"file_only": bar is not None})
+                    if bar is not None:
+                        postfix = f"loss {loss_metric:.4f}"
+                        for name in ("action_loss", "phase_acc"):
+                            if name in metrics:
+                                postfix += f" | {name} {metrics[name].item():.4f}"
+                        bar.set_postfix(postfix + f" | vram {peak_vram:.1f}G")
                     if self.use_wandb:
                         wandb_metrics = {
                             "loss - train": loss_metric,
@@ -532,6 +632,8 @@ class TrainAgent:
                 # count
                 cnt_batch += 1
                 if cnt_update >= self.n_updates:
+                    if bar is not None:
+                        bar.close()
                     return
 
     @main_rank_only
@@ -581,6 +683,33 @@ class TrainAgent:
         self.model.load_state_dict(data["model"], strict=True)
         log.info(
             f"Loaded model from {path} at update {self.cnt_update} batch {self.cnt_batch}"
+        )
+
+    @log_execution_time(log)
+    def load_init_weights(self, path: str):
+        """
+        Start a new stage from another run's weights (e.g., the open-pi0 Fractal checkpoint): matching weights are
+        loaded, experts that the checkpoint does not have (magnify, phase) keep their fresh initialization, and the
+        update counters / optimizer start from scratch. Any other missing weight is an error.
+        """
+        data = torch.load(path, weights_only=True, map_location="cpu")
+        state = {k.replace("_orig_mod.", ""): v for k, v in data["model"].items()}
+        own = self.model.state_dict()
+        new_experts = ("magnify", "phase")
+        shape_mismatch = [k for k, v in state.items() if k in own and own[k].shape != v.shape]
+        for k in shape_mismatch:
+            state.pop(k)
+        missing, unexpected = self.model.load_state_dict(state, strict=False)
+        not_new = [k for k in missing if not any(e in k for e in new_experts)]
+        if not_new or shape_mismatch:
+            raise RuntimeError(
+                f"init checkpoint {path} does not cover the base model: missing {not_new[:10]}, "
+                f"shape mismatch {shape_mismatch[:10]}"
+            )
+        log.info(
+            f"Initialized from {path} (update {data.get('cnt_update')}): {len(own) - len(missing)} tensors loaded, "
+            f"{len(missing)} new ({sorted({k.split('.')[0] if 'mixtures' not in k else k.split('.')[2] for k in missing})}), "
+            f"{len(unexpected)} unused ({sorted({k.split('.')[2] if 'mixtures' in k else k.split('.')[0] for k in unexpected})})"
         )
 
     @log_execution_time(log)

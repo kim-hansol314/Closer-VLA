@@ -13,6 +13,9 @@ from src.data.oxe.preprocess.multithreaded_adhoc_tfds_builder import (
 # avoid GCS nonsense errors
 tfds.core.utils.gcs_utils._is_gcs_disabled = True
 os.environ["NO_GCE_CHECK"] = "true"
+# checksums are only used for downloads; looking them up fails for builders defined under `src` on python 3.10
+# ('MultiplexedPath' object has no attribute 'parts', see doc/error.md), so skip it instead of patching tfds
+tfds.core.dataset_builder.DatasetBuilder._checksums_path = tfds.core.utils.classproperty(classmethod(lambda cls: None))
 
 
 def mod_features(mods, features):

@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><title>Closer-VLA 박스 편집기</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:flex;flex-direction:column;font:14px/1.45 -apple-system,"Apple SD Gothic Neo","Noto Sans KR",sans-serif;color:#222;background:#f3f3f3}
+#main{flex:1;min-height:0;display:flex;gap:12px;padding:10px}
+#left{width:320px;flex:none;display:flex;flex-direction:column;min-height:0}
+#legend{display:flex;gap:4px;margin-bottom:6px;font-size:12px}
+#legend span{padding:1px 6px;border-radius:3px}
+#list{flex:1;overflow:auto;background:#fff;border:1px solid #bbb;font-size:13px}
+.row{padding:2px 8px;cursor:pointer;border-bottom:1px solid #fff}
+.ep{padding-left:30px}
+.saved{color:#0b6b2b;background:#d9f2df}.unsaved{color:#9a4a00;background:#ffe6c7}.unopened{color:#707070;background:#fff}
+.cur{outline:2px solid #2f6fd0;outline-offset:-2px;font-weight:600}
+#mid{flex:none}
+#view{width:min(672px,calc(100vh - 60px),calc(100vw - 700px));aspect-ratio:1;cursor:crosshair;touch-action:none;background:#000;display:block}
+#right{flex:1;min-width:260px;max-width:340px;overflow:auto}
+#prev{width:100%;aspect-ratio:1;background:#000;display:block}
+#info{white-space:pre-wrap;margin:8px 0}
+#keys{color:#555;font-size:12px;white-space:pre-line}
+button{font:inherit;font-size:13px;margin:0 4px 4px 0}
+#status{padding:4px 10px;background:#e4e4e4;font-size:13px}
+#status.ok{color:#0a7d2a}#status.err{color:#fff;background:#b3261e}
+</style></head><body>
+<div id="main">
+ <div id="left"><div id="legend"></div><div id="list"></div></div>
+ <div id="mid"><canvas id="view"></canvas></div>
+ <div id="right"><div>모델이 보는 crop (선택한 목표)</div><canvas id="prev"></canvas><div id="info"></div>
+  <div id="btns"></div>
+  <div id="keys">← → 이동   Enter 확정·저장 후 다음
+드래그 박스 이동   휠 또는 + − 크기
+Tab 다음 목표   Delete 박스 없음   R 되돌리기
+A 같은 작업에 복사   N 다음 미확정</div></div>
+</div><div id="status">불러오는 중…</div>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), COLORS=["#ff3030","#2a8cff","#30d050"];
+const MARK={saved:"●",unsaved:"◐",unopened:"○"}, NAME={saved:"저장됨",unsaved:"저장 안 됨",unopened:"안 열어봄"};
+let D, items, view, manual, opened, pending={}, tasks=new Map(), i=0, active=0, drag=false, busy=false, img=null, timer=0, rows={};
+const view2d=$("view").getContext("2d"), prev2d=$("prev").getContext("2d");
+const item=()=>view[i], clamp=(v,a,b)=>Math.min(Math.max(v,a),b);
+
+function molmo(it){
+  const n=Math.max(it.targets.length,it.points.length,1);
+  return Array.from({length:n},(_,k)=>{const p=it.points[k]||null;
+    return {p:p?[clamp(p[0],0,1),clamp(p[1],0,1)]:[.5,.5],size:D.box,none:false,missing:!p};});
+}
+function boxes(it){
+  if(pending[it.id])return pending[it.id];
+  const m=manual[it.id];
+  return m?m.points.map((p,k)=>({p:p?[...p]:[.5,.5],size:m.sizes[k],none:!p,missing:false})):molmo(it);
+}
+function edit(){const it=item(); return pending[it.id]||(pending[it.id]=boxes(it).map(b=>({...b,p:[...b.p]})));}
+function record(bs,status){return {status,points:bs.map(b=>b.none?null:b.p),sizes:bs.map(b=>b.size)};}
+function state(it){return pending[it.id]?"unsaved":manual[it.id]?"saved":opened.has(it.id)?"unsaved":"unopened";}
+function win(b){
+  const s=Math.min(Math.max(b.size*(1+2*D.margin),D.min_crop),1), x=clamp(b.p[0],s/2,1-s/2), y=clamp(b.p[1],s/2,1-s/2);
+  return [x-s/2,y-s/2,x+s/2,y+s/2];
+}
+
+// ---------- server ----------
+async function post(url,body){
+  const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  const d=await r.json(); if(!r.ok)throw new Error(d.error||r.status); return d;
+}
+async function save(recs,url="/api/save"){
+  if(busy)return false;
+  busy=true;
+  try{const d=await post(url,recs); for(const k in d){manual[k]=d[k]; delete pending[k];} return true;}
+  catch(e){status("저장 실패, 수정은 이 창에 남아 있습니다: "+e.message+" (터미널에서 서버가 켜져 있는지 확인)","err",0); return false;}
+  finally{busy=false;}
+}
+
+// ---------- actions ----------
+function go(step){i=(i+step+view.length)%view.length; active=0; load();}
+function incomplete(bs){
+  if(!bs.some(b=>b.missing&&!b.none))return false;
+  status("MolmoPoint 점이 없는 목표가 있습니다. 박스를 옮기거나 Delete를 누른 뒤 저장하세요.","err",4000); return true;
+}
+function copies(it,bs,all=false){
+  const out={};
+  for(const o of tasks.get(it.instruction))
+    if(o.id!==it.id&&(all||(manual[o.id]||{}).status!=="confirmed")&&molmo(o).length===bs.length)out[o.id]=record(bs,"copied");
+  return out;
+}
+async function confirmBox(held=false){
+  if(busy)return;
+  const it=item(), bs=boxes(it); if(incomplete(bs))return;
+  const c=D.per_instruction?copies(it,bs):{}, n=Object.keys(c).length;
+  if(!await save({...c,[it.id]:record(bs,"confirmed")}))return;
+  // only move on if the user is still on the frame that was saved
+  // holding Enter stops at the last frame instead of wrapping to the first
+  if(item()===it&&!(held&&i===view.length-1))go(1); else {list();draw();}
+  status("저장했습니다"+(n?` (같은 작업 ${n}개에 복사)`:""),"ok",1500);
+}
+async function copyTask(){
+  if(busy)return;
+  const it=item(), bs=boxes(it); if(incomplete(bs))return;
+  let c=copies(it,bs), n=Object.keys(c).length, over=false;
+  const all=copies(it,bs,true), done=Object.keys(all).length-n;
+  if(done&&window.confirm(`같은 작업에 이미 확정된 프레임이 ${done}개 있습니다.\n\n확인: 확정된 ${done}개도 현재 박스로 덮어쓰기 (이전 내용은 백업)\n취소: ${n?`미확정 ${n}개에만 복사`:"복사하지 않음"}`)){c=all; n+=done; over=true;}
+  if(!n){status(done?"복사하지 않았습니다 (미확정 프레임 없음)":"이 작업에는 다른 프레임이 없습니다","",3000); return;}
+  if(!await save(c,over?"/api/overwrite":"/api/save"))return;
+  list(); draw(); status(`같은 작업 ${n}개에 복사했습니다.`+(state(item())==="saved"?"":" 현재 프레임은 Enter로 따로 확정하세요."),"ok",4000);
+}
+function nextOpen(){
+  for(let s=1;s<=view.length;s++){const j=(i+s)%view.length;
+    if((manual[view[j].id]||{}).status!=="confirmed"){i=j;active=0;load();return;}}
+  status("모두 확정했습니다","ok",1500);
+}
+function nextTarget(){active=(active+1)%boxes(item()).length; draw();}
+function toggleNone(){const b=edit()[active]; b.none=!b.none; changed();}
+function reset(){pending[item().id]=molmo(item()); changed();}
+function resize(d){const b=edit()[active]; b.size=clamp(b.size+d,D.min_size,D.max_size); changed();}
+function changed(){draw(); refresh(item());}
+
+// ---------- list ----------
+function taskState(eps){
+  const s=eps.map(state);
+  return s.every(x=>x==="saved")?"saved":s.every(x=>x==="unopened")?"unopened":"unsaved";
+}
+function taskText(name,eps){return `${MARK[taskState(eps)]} [${eps.filter(e=>state(e)==="saved").length}/${eps.length}] ${name}`;}
+function epText(it,n){return `${MARK[state(it)]} ${n+1}${pending[it.id]?"  (수정 중)":(manual[it.id]||{}).status==="copied"?"  (복사됨)":""}`;}
+function rowEl(text,cls,click){const d=document.createElement("div"); d.textContent=text; d.className="row "+cls; d.onclick=click; return d;}
+function list(){
+  const box=$("list"), top=box.scrollTop, cur=item(), frag=document.createDocumentFragment(); rows={};
+  for(const [name,eps] of tasks){
+    const isCur=name===cur.instruction, st=taskState(eps);
+    const t=rowEl(taskText(name,eps),st+(isCur&&D.per_instruction?" cur":""),()=>{
+      if(item().instruction===name)return;
+      const own=view.filter(v=>v.instruction===name); jump(own.find(v=>state(v)!=="saved")||own[0]);});
+    t.title=name; frag.append(t); if(isCur)rows.task=t;
+    if(isCur&&!D.per_instruction)eps.forEach((it,n)=>{
+      const r=rowEl(epText(it,n),"ep "+state(it)+(it===cur?" cur":""),()=>jump(it)); frag.append(r); rows[it.id]=[r,n];});
+  }
+  box.replaceChildren(frag); box.scrollTop=top;
+  const r=rows[cur.id]?rows[cur.id][0]:rows.task; if(r)r.scrollIntoView({block:"nearest"});
+  legend();
+}
+function refresh(it){ // cheap update while dragging
+  const r=rows[it.id], eps=tasks.get(it.instruction);
+  if(r){r[0].textContent=epText(it,r[1]); r[0].className="row ep "+state(it)+" cur";}
+  if(rows.task){rows.task.textContent=taskText(it.instruction,eps); rows.task.className="row "+taskState(eps)+(D.per_instruction?" cur":"");}
+  legend();
+}
+function legend(){
+  const n={saved:0,unsaved:0,unopened:0}; for(const it of items)n[state(it)]++;
+  $("legend").replaceChildren(...Object.keys(n).map(s=>{const e=document.createElement("span"); e.className=s; e.textContent=`${MARK[s]} ${NAME[s]} ${n[s]}`; return e;}));
+}
+function jump(it){i=view.indexOf(it); active=0; load();}
+
+// ---------- drawing ----------
+function load(){
+  const it=item(); drag=false; img=null; if(timer===-1)timer=0;
+  if(!opened.has(it.id)){opened.add(it.id); post("/api/opened",{id:it.id}).catch(()=>{});}
+  list(); draw();
+  const im=new Image(); im.onload=()=>{if(item()===it){img=im;draw();}};
+  im.onerror=()=>status("이미지를 불러오지 못했습니다 (서버가 켜져 있는지 확인)","err",0);
+  im.src="/img/"+items.indexOf(it);
+}
+function fit(c,ctx){const r=c.getBoundingClientRect(), k=window.devicePixelRatio||1, w=Math.max(1,Math.round(r.width*k));
+  if(c.width!==w||c.height!==w){c.width=c.height=w;} ctx.imageSmoothingQuality="high"; return [w,k];}
+function draw(){
+  const it=item(), bs=boxes(it), g=view2d, [S,k]=fit($("view"),g); active=Math.min(active,bs.length-1);
+  g.clearRect(0,0,S,S); if(img)g.drawImage(img,0,0,S,S);
+  bs.forEach((b,n)=>{ if(b.none)return;
+    const c=COLORS[n%3], x=b.p[0]*S, y=b.p[1]*S, h=b.size/2*S;
+    if(n===active){const w=win(b).map(v=>v*S); g.strokeStyle="#ffd400"; g.lineWidth=2*k; g.setLineDash([6*k,4*k]); g.strokeRect(w[0],w[1],w[2]-w[0],w[3]-w[1]);}
+    g.setLineDash(b.missing?[3*k,3*k]:[]); g.strokeStyle=c; g.lineWidth=(n===active?3:1)*k; g.strokeRect(x-h,y-h,2*h,2*h); g.setLineDash([]);
+    g.beginPath(); g.arc(x,y,5*k,0,7); g.fillStyle=c; g.fill(); g.strokeStyle="#fff"; g.lineWidth=2*k; g.stroke();
+    g.fillStyle=c; g.font=`bold ${14*k}px sans-serif`; g.fillText(n+1,x-h+4*k,y-h+15*k);});
+  const b=bs[active], q=prev2d, [P]=fit($("prev"),q); q.fillStyle="#000"; q.fillRect(0,0,P,P);
+  if(b.none){q.fillStyle="#fff"; q.font=`${P/18}px sans-serif`; q.textAlign="center"; q.fillText("박스 없음 (crop off)",P/2,P/2);}
+  else if(img){const w=win(b).map(v=>Math.round(v*img.width)); q.drawImage(img,w[0],w[1],w[2]-w[0],w[3]-w[1],0,0,P,P);}
+  const m=manual[it.id], st=pending[it.id]?"수정 중 (Enter로 확정)":m?(m.status==="confirmed"?"확정됨":"복사됨"):"MolmoPoint";
+  $("info").textContent=`${it.instruction}\n\n목표 (선택: ${active+1})\n`+bs.map((x,n)=>`  ${n+1}. ${it.targets[n]||""}${x.missing?"  [점 없음]":""}${x.none?"  [박스 없음]":""}`).join("\n")+`\n\n크기 ${b.size.toFixed(2)}   상태: ${st}\n${it.id}`;
+  if(!timer)base();
+}
+function base(){
+  const v=Object.values(manual); $("status").className="";
+  $("status").textContent=`${i+1} / ${view.length}    확정 ${v.filter(m=>m.status==="confirmed").length}, 복사 ${v.filter(m=>m.status==="copied").length}    → ${D.path}`;
+}
+function status(text,cls,ms){
+  clearTimeout(timer); timer=0; $("status").textContent=text; $("status").className=cls;
+  timer=ms?setTimeout(()=>{timer=0;base();},ms):-1;
+}
+
+// ---------- input ----------
+// e.code is the physical key, so shortcuts also work while the Korean input source is on
+const KEYS={ArrowLeft:()=>go(-1),ArrowRight:()=>go(1),Enter:confirmBox,NumpadEnter:confirmBox,Tab:nextTarget,
+  Delete:toggleNone,Backspace:toggleNone,KeyR:reset,KeyA:copyTask,KeyN:nextOpen,
+  Equal:()=>resize(.02),NumpadAdd:()=>resize(.02),Minus:()=>resize(-.02),NumpadSubtract:()=>resize(-.02)};
+const ENTER=new Set(["Enter","NumpadEnter"]);
+const REPEAT=new Set(["ArrowLeft","ArrowRight","Equal","Minus","NumpadAdd","NumpadSubtract"]);
+addEventListener("keydown",e=>{
+  if(!D||e.metaKey||e.ctrlKey||e.altKey||!KEYS[e.code])return;
+  e.preventDefault(); if(busy)return;
+  // holding Enter confirms frame after frame, but only once the next image is on screen
+  if(e.repeat&&ENTER.has(e.code)){if(img)confirmBox(true); return;}
+  if(e.repeat&&!REPEAT.has(e.code))return; KEYS[e.code]();});
+const V=$("view"), pos=e=>{const r=V.getBoundingClientRect(); return [clamp((e.clientX-r.left)/r.width,0,1),clamp((e.clientY-r.top)/r.height,0,1)];};
+function move(e){const b=edit()[active]; b.p=pos(e); b.none=b.missing=false; changed();}
+V.addEventListener("pointerdown",e=>{
+  if(!D||busy||e.button)return; e.preventDefault(); V.setPointerCapture(e.pointerId);
+  const [x,y]=pos(e), hit=boxes(item()).findIndex((b,n)=>n!==active&&!b.none&&Math.abs(x-b.p[0])<=b.size/2&&Math.abs(y-b.p[1])<=b.size/2);
+  if(hit>=0)active=hit; drag=true; move(e);});
+V.addEventListener("pointermove",e=>{if(drag&&!busy)move(e);});
+for(const t of ["pointerup","pointercancel"])V.addEventListener(t,()=>{drag=false;});
+let wheel=0; // a trackpad sends many small steps
+V.addEventListener("wheel",e=>{if(!D)return; e.preventDefault(); if(busy)return; wheel-=e.deltaMode?e.deltaY*30:e.deltaY;
+  const n=Math.trunc(wheel/30); if(n){wheel-=n*30; resize(.02*clamp(n,-3,3));}},{passive:false});
+addEventListener("resize",()=>D&&draw());
+addEventListener("beforeunload",e=>{if(Object.keys(pending).length)e.preventDefault();});
+for(const [t,f] of [["확정·저장",confirmBox],["박스 없음",toggleNone],["되돌리기",reset],["작업에 복사",copyTask],["다음 미확정",nextOpen]]){
+  const b=document.createElement("button"); b.textContent=t; b.onclick=()=>{b.blur(); if(D&&!busy)f();}; $("btns").append(b);}
+
+fetch("/api/items").then(r=>r.json()).then(d=>{
+  D=d; items=d.items; manual=d.manual; opened=new Set(d.opened);
+  for(const it of items){if(!tasks.has(it.instruction))tasks.set(it.instruction,[]); tasks.get(it.instruction).push(it);}
+  view=d.per_instruction?[...tasks.values()].map(e=>e[0]):items;
+  load();
+}).catch(e=>status("불러오지 못했습니다: "+e.message,"err",0));
+</script></body></html>

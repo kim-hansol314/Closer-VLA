@@ -521,6 +521,22 @@ class PiZero(nn.Module, NoSyncBase):
         gate = (gate & ~drop) | (~gate & force)
         return gate & magnify_valid.bool()
 
+    def _get_crop_upscaler(self):
+        """None for the default bilinear resize; built lazily so the SR network sits on the model's device.
+        Kept out of nn.Module registration, so it is never trained, saved, or wrapped by DDP."""
+        method = self.magnify_cfg.get("upscale", "bilinear")
+        if method == "bilinear":
+            return None
+        if self.__dict__.get("_crop_upscaler") is None:
+            from src.model.vla.upscale import CropUpscaler
+
+            self.__dict__["_crop_upscaler"] = CropUpscaler(
+                method=method,
+                weights_dir=self.magnify_cfg.get("upscale_weights_dir", "checkpoints/sr"),
+                device=next(self.parameters()).device,
+            )
+        return self.__dict__["_crop_upscaler"]
+
     def prepare_magnify_inputs(
         self,
         images: torch.ByteTensor,
@@ -547,6 +563,7 @@ class PiZero(nn.Module, NoSyncBase):
             out_size=self.cfg.vision.config.image_size,
             margin=self.magnify_cfg.get("bbox_margin", 0.25),
             min_size=self.magnify_cfg.get("min_crop_size", 0.2),
+            upscaler=self._get_crop_upscaler(),
         )
         magnify_pixel_values = process_images(
             crops,
@@ -691,6 +708,7 @@ class PiZero(nn.Module, NoSyncBase):
         magnify_valid: Optional[torch.BoolTensor],
         bsz: int,
         device: torch.device,
+        phase_latched: Optional[torch.BoolTensor] = None,
     ) -> torch.BoolTensor:
         mode = self.magnify_cfg.get("inference_gate", "phase")
         if mode == "always":
@@ -702,6 +720,8 @@ class PiZero(nn.Module, NoSyncBase):
                 phase_logits.argmax(dim=-1),
                 torch.tensor(self.magnify_gate_phases, device=device),
             )
+            if phase_latched is not None:  # the caller keeps the gate on once it opened, until the release
+                gate = gate | phase_latched.to(device).bool()
         if magnify_valid is not None:
             gate = gate & magnify_valid.bool()
         return gate
@@ -725,11 +745,13 @@ class PiZero(nn.Module, NoSyncBase):
         magnify_pixel_values: Optional[torch.FloatTensor] = None,
         target_bboxes: Optional[torch.FloatTensor] = None,
         magnify_valid: Optional[torch.BoolTensor] = None,
+        phase_latched: Optional[torch.BoolTensor] = None,
         return_phase: bool = False,
         **unused_training_inputs,  # labels, depth images, cnt_update
     ):
         """
         Returns actions [Batch_Size, Horizon_Steps, Action_Dim], plus (phase_logits, magnify_gate) if return_phase
+        phase_latched [Batch_Size]: with inference_gate=phase, keeps magnify on regardless of the predicted phase
         """
         dtype, device = pixel_values.dtype, pixel_values.device
         bsz = pixel_values.size(0)
@@ -776,7 +798,7 @@ class PiZero(nn.Module, NoSyncBase):
         magnify_gate = None
         if self.use_magnify:
             magnify_gate = self._inference_magnify_gate(
-                phase_logits, magnify_valid, bsz, device
+                phase_logits, magnify_valid, bsz, device, phase_latched
             )
             magnify_cols = self.block_slices["magnify"]
             action_mask = action_mask.clone()

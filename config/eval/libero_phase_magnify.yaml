@@ -38,6 +38,8 @@ magnify:
   gate_mode: phase
   gate_phases: [1]
   inference_gate: phase  # phase (predicted) / always / never
+  upscale: bilinear  # crop -> 224: bilinear / bicubic / esrgan_x2plus / esrgan_x4plus / general_x4v3 / swinir_m_x2 / swinir_m_x4
+  upscale_weights_dir: checkpoints/sr  # SR weights, see scripts/data/download_sr_weights.sh
 
 mixture:
   vlm:   # gemma

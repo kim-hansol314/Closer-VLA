@@ -340,7 +340,9 @@ def make_dataset_from_rlds(
         skip_norm (bool): If true, skips normalization of actions and proprio. Default: False.
         ignore_errors (bool): If true, skips erroneous dataset elements via dataset.ignore_errors(). Default: False.
         target_bbox_path (str, optional): json of per-episode target boxes (see `utils/target_bbox.py`). If
-            provided, adds observation["target_bbox"] and observation["target_bbox_valid"].
+            provided, adds observation["target_bbox"], observation["target_bbox_valid"] and
+            observation["target_dist"] (horizontal EE distance to the active target, for distance phase labels)
+            and observation["target_segment"] (index of the release ending each step's segment, for the phase latch).
         num_parallel_reads (int): number of parallel read workers. Default to AUTOTUNE.
         num_parallel_calls (int): number of parallel calls for traj_map operations. Default to AUTOTUNE.
     Returns:
@@ -358,7 +360,7 @@ def make_dataset_from_rlds(
     REQUIRED_KEYS = {"observation", "action"}
 
     if target_bbox_path is not None:
-        target_bbox_table, target_bboxes = load_target_bbox_table(target_bbox_path)
+        target_bbox_table = load_target_bbox_table(target_bbox_path)
 
     def restructure(traj):
         # apply a standardization function, if provided
@@ -395,9 +397,13 @@ def make_dataset_from_rlds(
 
         # keyed by the first primary image of the episode
         if target_bbox_path is not None:
-            new_obs["target_bbox"], new_obs["target_bbox_valid"] = lookup_target_bbox(
+            (
+                new_obs["target_bbox"],
+                new_obs["target_bbox_valid"],
+                new_obs["target_dist"],
+                new_obs["target_segment"],
+            ) = lookup_target_bbox(
                 target_bbox_table,
-                target_bboxes,
                 old_obs[image_obs_keys["primary"]][0],
                 traj_len,
             )

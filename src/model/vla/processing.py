@@ -81,6 +81,7 @@ def crop_to_bboxes(
     out_size: int,
     margin: float = 0.25,
     min_size: float = 0.2,
+    upscaler=None,
 ) -> Tuple[torch.ByteTensor, torch.FloatTensor]:
     """
     Crop a square window around each box and resize it to out_size.
@@ -89,6 +90,7 @@ def crop_to_bboxes(
     bboxes: [Batch_Size, 4] normalized (x0, y0, x1, y1)
     margin: context added on each side, as a fraction of the box size
     min_size: minimum window side, as a fraction of the shorter image side
+    upscaler: optional `upscale.CropUpscaler` that enlarges the crops to out_size; None is bilinear
 
     Returns the crops [Batch_Size, 3, out_size, out_size] uint8 and the actual crop windows, normalized.
     """
@@ -109,18 +111,24 @@ def crop_to_bboxes(
         y0 = int(round((center[i, 1] - side[i] / 2).item()))
         s = max(int(round(side[i].item())), 1)
         x0, y0 = min(max(x0, 0), width - s), min(max(y0, 0), height - s)
-        crop = images[i : i + 1, :, y0 : y0 + s, x0 : x0 + s].float()
-        crops.append(
-            F.interpolate(
-                crop,
-                size=(out_size, out_size),
-                mode="bilinear",
-                align_corners=False,
-                antialias=True,
-            )
-        )
+        crops.append(images[i : i + 1, :, y0 : y0 + s, x0 : x0 + s].float())
         windows.append([x0 / width, y0 / height, (x0 + s) / width, (y0 + s) / height])
-    crops = torch.cat(crops).round().clamp(0, 255).to(torch.uint8)
+    if upscaler is None:
+        crops = torch.cat(
+            [
+                F.interpolate(
+                    crop,
+                    size=(out_size, out_size),
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=True,
+                )
+                for crop in crops
+            ]
+        )
+    else:
+        crops = upscaler(crops, out_size)
+    crops = crops.round().clamp(0, 255).to(torch.uint8)
     return crops, torch.tensor(windows, dtype=torch.float32)
 
 

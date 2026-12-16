@@ -17,6 +17,7 @@ seed: 42
 pretrained_model_path: ${oc.env:TRANSFORMERS_CACHE}/paligemma-3b-pt-224
 load_pretrained_weights: True
 resume_checkpoint_path: # fractal check point
+init_checkpoint_path:  # new stage from another run's weights, e.g. checkpoints/init/fractal_open-pi-zero_reproduce_step33273.pt (magnify / phase start fresh)
 train_vlm: True
 action_expert_adaptive_mode:  # adaLN, adaLN-Zero, or None
 use_torch_compile: True
@@ -56,12 +57,17 @@ data:
     traj_transform_threads: 10
     traj_read_threads: 10
     load_depth: False
-    # from scripts/data/annotate_target_bbox.py, run on the same data_path
-    target_bbox_path: config/target_bbox/libero_bbox.json
-    phase_labels:  # heuristic labels from gripper events, see src/data/traj_transforms.py
-      pre_steps: 15   # ~0.75s before a gripper event at 20Hz
-      post_steps: 5
+    # per-step MolmoPoint place-target boxes + EE distance to the target, from
+    # scripts/data/annotate_molmo_targets.py run on the same data_path (one json per data dir / stage)
+    target_bbox_path: config/target_bbox/libero_90_molmo.json
+    phase_labels:  # see src/data/traj_transforms.py add_phase_labels
+      mode: distance  # fine (1) while the EE is within tau of the place target (horizontal); or `gripper` events
+      tau: 0.03  # meters; ~13 steps (0.65 s) before the release on the LIBERO demos
+      latch: True  # distance mode: phase goes 0 -> 1 once, at the last approach, and stays 1 until the release
+      latch_gap: 10  # steps; near runs separated by shorter gaps count as one approach
       num_classes: ${phase.num_classes}
+      pre_steps: 15   # mode=gripper only: ~0.75s before a gripper event at 20Hz
+      post_steps: 5
       gripper_closed_value: 1.0  # libero actions in this repo: 1 close, 0 open
 
 wandb:
@@ -69,7 +75,9 @@ wandb:
   project: pi0-phase-magnify
   run: ${now:%H-%M-%S}_${name}
 
-log_freq: 16
+log_freq: 16  # batches between metric lines (in run.log; on the console too when progress_bar is off)
+progress_bar: True  # console: tqdm bar of gradient updates instead of the metric lines
+progress_bar_epochs: 1  # one bar line per this many epochs; a full line stays and the next starts below
 n_epochs: 80 # 3786400*10/273465=138.46 33273*1024/574571=59.29
 n_updates: ${eval:'${total_transitions} // ${global_batch_size} * ${n_epochs}'}  
 save_model_freq: ${eval:'${total_transitions} // ${global_batch_size} * 5'}
@@ -121,6 +129,8 @@ magnify:
   gate_drop_prob: 0.1  # training: randomly hide magnify in gated-on samples
   gate_force_prob: 0.1  # training: randomly show magnify in gated-off samples
   inference_gate: phase  # phase (predicted) / always / never
+  upscale: bilinear  # crop -> 224: bilinear / bicubic / esrgan_x2plus / esrgan_x4plus / general_x4v3 / swinir_m_x2 / swinir_m_x4
+  upscale_weights_dir: checkpoints/sr  # SR weights, see scripts/data/download_sr_weights.sh
 
 mixture:
   vlm:   # gemma

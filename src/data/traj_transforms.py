@@ -4,8 +4,10 @@ that represents a single trajectory, meaning each tensor has the same leading di
 length).
 """
 
+from functools import partial
 from typing import Optional
 
+import numpy as np
 import tensorflow as tf
 
 
@@ -102,14 +104,50 @@ def chunk_act_obs(
     return traj
 
 
+def latch_phase(near: np.ndarray, segment: np.ndarray, gap: int) -> np.ndarray:
+    """Per segment ending with a release (segment >= 0): 1 from the start of the last approach to the release, i.e.
+    the earliest near step reachable backwards from the release without `gap` consecutive far steps; 0 before.
+    Steps with segment -1 keep `near`."""
+    out = np.where(segment < 0, near, 0).astype(np.int32)
+    for s in np.unique(segment[segment >= 0]):
+        idx = np.nonzero(segment == s)[0]
+        start, far = None, 0
+        for j in range(len(idx) - 1, -1, -1):
+            if near[idx[j]]:
+                start, far = j, 0
+            else:
+                far += 1
+                if far >= gap:
+                    break
+        if start is not None:
+            out[idx[start] : idx[-1] + 1] = 1
+    return out
+
+
 def add_phase_labels(
     traj: dict,
     pre_steps: int = 15,
     post_steps: int = 5,
     num_classes: int = 2,
     gripper_closed_value: float = 1.0,
+    mode: str = "gripper",
+    tau: float = 0.04,
+    latch: bool = False,
+    latch_gap: int = 10,
 ) -> dict:
-    """Heuristic manipulation phase labels from gripper open/close events in the (unchunked) actions.
+    """Manipulation phase labels, added as traj["observation"]["phase"] of shape [traj_len].
+
+    mode="distance": fine manipulation (1) while the end effector is within `tau` meters (horizontally) of the
+    active target's reference point, i.e. near the place location (or the handle / knob for tasks without a
+    placement), regardless of grasping. Needs observation["target_dist"] from per-step target annotations
+    (scripts/data/annotate_molmo_targets.py). Only num_classes=2.
+    With latch=True the phase goes 0 -> 1 once per segment that ends with a release (observation["target_segment"]
+    >= 0): it is 1 from the start of the last approach (steps within tau, joined across gaps shorter than latch_gap
+    steps) until the release, and 0 before it, so passing near the target earlier (opening the drawer it goes into,
+    starting above it) does not count. Steps with no release ahead (segment -1: after the last release, or tasks
+    without one) keep the plain labels. Matches the latched phase at inference (scripts/eval_libero.py).
+
+    mode="gripper": heuristic labels from gripper open/close events in the (unchunked) actions, as below.
 
     Timesteps within [event - pre_steps, event + post_steps] of a gripper event are fine manipulation, the rest
     is coarse motion (approach / transport). Adds traj["observation"]["phase"] of shape [traj_len]:
@@ -118,6 +156,20 @@ def add_phase_labels(
 
     Assumes the last action dimension is an unnormalized binary gripper action.
     """
+    assert mode in ("gripper", "distance"), f"Unknown phase label mode: {mode}"
+    if mode == "distance":
+        assert num_classes == 2, "distance phase labels are binary"
+        if "target_dist" not in traj["observation"]:
+            raise ValueError("distance phase labels need per-step target annotations (data target_bbox_path)")
+        near = tf.cast(traj["observation"]["target_dist"] < tau, tf.int32)
+        if latch:
+            near = tf.numpy_function(
+                partial(latch_phase, gap=latch_gap), [near, traj["observation"]["target_segment"]], tf.int32
+            )
+            near.set_shape(traj["observation"]["target_dist"].shape)
+        traj["observation"]["phase"] = near
+        return traj
+
     assert num_classes in (2, 3), f"Unsupported number of phase classes: {num_classes}"
     closed = tf.abs(traj["action"][:, -1] - gripper_closed_value) < 0.5
     traj_len = tf.shape(closed)[0]
